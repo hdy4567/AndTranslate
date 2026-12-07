@@ -140,22 +140,23 @@ class YoutubeViewModel : ViewModel() {
                             repeat(currentJpLines.size) { finalTransLines.add("") }
                         }
 
-                        batchToProcess.forEachIndexed { index, payload ->
+                        val pronLines = pronRaw.split("\n")
+                        // [PERF] 줄마다 레지스트리를 갱신(=대본 전체 재렌더)하지 않고 배치당 1회만 반영
+                        val translatedBatch = batchToProcess.mapIndexed { index, payload ->
                             val tLine = finalTransLines.getOrNull(index) ?: ""
-                            val rLine = pronRaw.split("\n").getOrNull(index) ?: ""
+                            val rLine = pronLines.getOrNull(index) ?: ""
                             val pKo = if (com.viitor.pipeline.core.GlobalSubtitleRelay.isPron3LayerEnabled && rLine.isNotBlank()) {
                                  com.viitor.pipeline.core.JapanesePronunciationAgent.convertRomajiToHangul(rLine)
                             } else ""
 
-                            com.viitor.pipeline.core.GlobalSubtitleRelay.upsertTranscriptFull(
-                                com.viitor.pipeline.core.SubtitleData(
-                                    anchorTimeMs = payload.anchorTimeMs,
-                                    origin1layer = payload.origin1layer,
-                                    tras2layer = tLine,
-                                    pron3layer = pKo
-                                )
+                            com.viitor.pipeline.core.SubtitleData(
+                                anchorTimeMs = payload.anchorTimeMs,
+                                origin1layer = payload.origin1layer,
+                                tras2layer = tLine,
+                                pron3layer = pKo
                             )
                         }
+                        com.viitor.pipeline.core.GlobalSubtitleRelay.upsertTranscriptFullBatch(translatedBatch)
                     } catch (e: Exception) {
                         Log.e("YoutubeViewModel", "Batch error", e)
                     }

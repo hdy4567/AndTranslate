@@ -124,10 +124,14 @@ class ScriptFragment : Fragment() {
             }
         }
 
-        // [AB-LOOP-SYNC] 루프 상태 변화 시 대본 하이라이트 즉각 갱신
+        // [AB-LOOP-SYNC] 루프 상태 변화 시 이전/새 구간(A~B 앵커 사이) 줄만 갱신
         viewLifecycleOwner.lifecycleScope.launch {
-            com.viitor.pipeline.core.GlobalSubtitleRelay.loopConfig.collectLatest {
-                adapter.notifyDataSetChanged()
+            var prev = com.viitor.pipeline.core.GlobalSubtitleRelay.LoopConfig()
+            com.viitor.pipeline.core.GlobalSubtitleRelay.loopConfig.collect { cfg ->
+                if (cfg.enabled != prev.enabled || cfg.startMs != prev.startMs || cfg.endMs != prev.endMs) {
+                    adapter.notifyLoopRangeChanged(prev, cfg)
+                }
+                prev = cfg
             }
         }
 
@@ -156,14 +160,13 @@ class ScriptFragment : Fragment() {
                 when {
                     selectedItem.startsWith("🔁") -> {
                         val currentList = adapter.getItems()
-                        val idx = currentList.indexOfFirst { it.anchorTimeMs == selectedLine.anchorTimeMs }
-                        val nextTime = if (idx != -1 && idx + 1 < currentList.size) {
+                        val idx = com.viitor.pipeline.core.GlobalSubtitleRelay.lowerBound(currentList, selectedLine.anchorTimeMs)
+                        val nextTime = if (idx + 1 < currentList.size) {
                             currentList[idx + 1].anchorTimeMs
                         } else {
                             selectedLine.anchorTimeMs + 4000L
                         }
                         sharedViewModel.setAbLoop(selectedLine.anchorTimeMs, nextTime)
-                        adapter.notifyDataSetChanged()
                         Toast.makeText(requireContext(), "🔁 A-B 구간 반복 활성화: ${selectedLine.origin1layer.take(15)}...", Toast.LENGTH_SHORT).show()
                     }
                     selectedItem.startsWith("⏸") -> {
@@ -173,7 +176,6 @@ class ScriptFragment : Fragment() {
                     }
                     selectedItem.startsWith("❌") -> {
                         sharedViewModel.clearAbLoop()
-                        adapter.notifyDataSetChanged()
                         Toast.makeText(requireContext(), "A-B 구간 반복이 해제되었습니다.", Toast.LENGTH_SHORT).show()
                     }
                 }

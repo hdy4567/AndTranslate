@@ -338,15 +338,22 @@ class BrowserFragment : Fragment() {
             viewModel.currentTimeMs.collectLatest { timeMs ->
                 sharedViewModel.broadcastRealtimeSync(timeMs)
                 val loop = com.viitor.pipeline.core.GlobalSubtitleRelay.loopConfig.value
+                // [AB-LOOP] 앵커 2개(A,B) + 기존 앵커 점프(commandJumpToTime) 재사용: 비교 1회, 추가 렌더 없음
                 if (loop.enabled && timeMs >= loop.endMs && !isShadowPausing) {
                     if (loop.shadowPauseEnabled) {
                         isShadowPausing = true
                         webView?.evaluateJavascript("var v=document.querySelector('video'); if(v) v.pause();", null)
-                        kotlinx.coroutines.delay(loop.shadowPauseMs)
-                        webView?.evaluateJavascript("if(window.andTransShadow) window.andTransShadow.seekTo(${loop.startMs});", null)
-                        isShadowPausing = false
+                        // collectLatest 취소에 휘말려 isShadowPausing이 true로 고착되지 않도록 별도 코루틴 + finally
+                        viewLifecycleOwner.lifecycleScope.launch {
+                            try {
+                                kotlinx.coroutines.delay(loop.shadowPauseMs)
+                                sharedViewModel.commandJumpToTime(loop.startMs)
+                            } finally {
+                                isShadowPausing = false
+                            }
+                        }
                     } else {
-                        webView?.evaluateJavascript("if(window.andTransShadow) window.andTransShadow.seekTo(${loop.startMs});", null)
+                        sharedViewModel.commandJumpToTime(loop.startMs)
                     }
                 }
             }

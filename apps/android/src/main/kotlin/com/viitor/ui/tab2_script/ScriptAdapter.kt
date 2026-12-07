@@ -9,6 +9,7 @@ import android.view.ViewGroup
 import android.widget.TextView
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.RecyclerView
 import com.viitor.R
 import com.viitor.data.local.VocabularyEntity
@@ -38,34 +39,57 @@ class ScriptAdapter(
 
     private var currentActiveIndex = -1
 
+    /** [PERF] 전체 재렌더(notifyDataSetChanged) 대신 DiffUtil로 실제 바뀐 줄만 갱신 */
     fun submitList(newList: List<SubtitleData>) {
+        if (newList === items) return
+        val oldList = items
+        val activeAnchor = oldList.getOrNull(currentActiveIndex)?.anchorTimeMs
+
+        val diff = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+            override fun getOldListSize() = oldList.size
+            override fun getNewListSize() = newList.size
+            override fun areItemsTheSame(o: Int, n: Int) = oldList[o].anchorTimeMs == newList[n].anchorTimeMs
+            override fun areContentsTheSame(o: Int, n: Int) = oldList[o] == newList[n]
+        }, false)
+
         items = newList
-        currentActiveIndex = -1
-        notifyDataSetChanged()
+        currentActiveIndex = if (activeAnchor != null) {
+            val idx = GlobalSubtitleRelay.lowerBound(newList, activeAnchor)
+            if (idx < newList.size && newList[idx].anchorTimeMs == activeAnchor) idx else -1
+        } else -1
+        diff.dispatchUpdatesTo(this)
     }
 
+    /** [PERF] 단어장 변경 시: 추가/삭제된 단어가 등장하는 줄만 갱신 */
     fun setSavedWords(list: List<VocabularyEntity>) {
+        val newWords = list.map { it.word.trim().lowercase() }.filter { it.isNotBlank() }.toHashSet()
+        val changed = (newWords - savedVocabWords) + (savedVocabWords - newWords)
         savedVocabList = list
-        savedVocabWords = list.map { it.word.trim() }.filter { it.isNotBlank() }.toSet()
-        notifyDataSetChanged()
+        savedVocabWords = newWords
+        if (changed.isEmpty()) return
+        items.forEachIndexed { i, line ->
+            val text = line.origin1layer.lowercase()
+            if (changed.any { text.contains(it) }) notifyItemChanged(i)
+        }
+    }
+
+    /** [PERF] A-B 루프 변경 시: 이전/새 루프 구간에 걸친 줄만 갱신 */
+    fun notifyLoopRangeChanged(old: GlobalSubtitleRelay.LoopConfig, new: GlobalSubtitleRelay.LoopConfig) {
+        fun range(c: GlobalSubtitleRelay.LoopConfig) {
+            if (!c.enabled || items.isEmpty()) return
+            val from = GlobalSubtitleRelay.lowerBound(items, c.startMs)
+            val to = GlobalSubtitleRelay.lowerBound(items, c.endMs + 1)
+            if (to > from) notifyItemRangeChanged(from, to - from)
+        }
+        range(old)
+        range(new)
     }
 
     fun updateSyncTime(timeMs: Long, layoutManager: androidx.recyclerview.widget.LinearLayoutManager? = null) {
         if (items.isEmpty()) return
 
-        var newIndex = -1
-        for (i in items.indices) {
-            val isCurrent = if (i < items.size - 1) {
-                timeMs in items[i].anchorTimeMs until items[i+1].anchorTimeMs
-            } else {
-                timeMs >= items[i].anchorTimeMs
-            }
-            
-            if (isCurrent) {
-                newIndex = i
-                break
-            }
-        }
+        // [PERF] 이진 탐색: anchorTimeMs <= timeMs 인 마지막 줄 (기존 선형 스캔과 동일 결과)
+        val newIndex = GlobalSubtitleRelay.lowerBound(items, timeMs + 1) - 1
 
         if (newIndex != -1 && newIndex != currentActiveIndex) {
             val oldIndex = currentActiveIndex
@@ -111,9 +135,9 @@ class ScriptAdapter(
             val tokens = MorphemeAgent.tokenize(line.origin1layer)
             
             tokens.forEach { token ->
-                val trimmedToken = token.trim()
-                val isSavedVocab = GlobalSubtitleRelay.isVocabHighlightEnabled && (savedVocabWords.contains(trimmedToken) || 
-                        savedVocabWords.any { it.isNotBlank() && trimmedToken.contains(it, ignoreCase = true) })
+                // [PERF] 저장 단어 전체 순회(any/contains) 대신 Set O(1) 조회
+                val isSavedVocab = GlobalSubtitleRelay.isVocabHighlightEnabled &&
+                        savedVocabWords.contains(token.trim().lowercase())
 
                 val chip = TextView(itemView.context).apply {
                     text = token
