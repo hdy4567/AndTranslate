@@ -72,23 +72,22 @@ class YoutubeLiveSubtitleAgent(
                     val romajiLines = rawRomaji.split("\n")
                     
                     // 조립 및 릴레이
-                    batchToProcess.forEachIndexed { index, payload ->
+                    val translatedBatch = batchToProcess.mapIndexed { index, payload ->
                         val tLine = koLines.getOrNull(index) ?: ""
                         val rLine = romajiLines.getOrNull(index) ?: ""
                         val pKo = if (GlobalSubtitleRelay.isPron3LayerEnabled && rLine.isNotBlank()) {
                             JapanesePronunciationAgent.convertRomajiToHangul(rLine)
                         } else ""
-                        
-                        val data = SubtitleData(
+
+                        SubtitleData(
                             anchorTimeMs = payload.anchorTimeMs,
                             origin1layer = payload.origin1layer,
                             tras2layer = tLine,
                             pron3layer = pKo
                         )
-                        
-                        // 대본 레지스트리에 업데이트 (하이재킹 결과 누적)
-                        GlobalSubtitleRelay.upsertTranscriptFull(data)
                     }
+                    // [PERF] 대본 레지스트리에 배치 단위로 1회 반영 (하이재킹 결과 누적)
+                    GlobalSubtitleRelay.upsertTranscriptFullBatch(translatedBatch)
                     Log.d("YoutubeLiveAgent", "[SOURCE-B] Batch Processed: $combinedJpText")
                 } catch (e: Exception) {
                     Log.e("YoutubeLiveAgent", "Source B processing error", e)

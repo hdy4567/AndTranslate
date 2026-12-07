@@ -35,7 +35,8 @@ object GlobalSubtitleRelay {
 
     fun updateSavedVocab(list: List<com.viitor.data.local.VocabularyEntity>) {
         savedVocabList = list
-        savedVocabWords = list.map { it.word.trim() }.filter { it.isNotBlank() }.toSet()
+        // [PERF] 소문자 정규화 Set: 토큰 단위 O(1) 조회용
+        savedVocabWords = list.map { it.word.trim().lowercase() }.filter { it.isNotBlank() }.toHashSet()
         onVocabUpdated?.invoke()
     }
 
@@ -121,91 +122,115 @@ object GlobalSubtitleRelay {
 
     private val transcriptRegistry: List<SubtitleData> get() = _transcriptRegistry.value
 
-    /** [V5-PATCH-LOGIC] 전체 대본을 레지스트리에 일괄 업데이트 (Global Atomic Dedupe) */
+    private val WHITESPACE_REGEX = Regex("\\s+")
+    private val NON_WORD_REGEX = Regex("[^\\p{L}\\p{N}]")
+
+    /** [PERF] 자막 조각(롤링 자막)은 시간상 인접해서만 발생하므로, 직전 N개 문장과만 비교 */
+    private const val DEDUPE_WINDOW = 6
+
+    /** [PERF] anchorTimeMs 기준 정렬된 리스트에서 anchorTimeMs >= timeMs 인 첫 인덱스 (이진 탐색) */
+    fun lowerBound(list: List<SubtitleData>, timeMs: Long): Int {
+        var lo = 0
+        var hi = list.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (list[mid].anchorTimeMs < timeMs) lo = mid + 1 else hi = mid
+        }
+        return lo
+    }
+
+    /** [V5-PATCH-LOGIC] 전체 대본을 레지스트리에 일괄 업데이트 (Windowed Dedupe, O(n)) */
     @Synchronized
     fun updateTranscript(newList: List<SubtitleData>) {
-        val deduped = mutableListOf<SubtitleData>()
+        val deduped = ArrayList<SubtitleData>(newList.size)
         val sortedInput = newList.sortedBy { it.anchorTimeMs }
-        
+
         for (item in sortedInput) {
-            val text = item.origin1layer.trim().replace(Regex("\\s+"), " ")
+            val text = item.origin1layer.trim().replace(WHITESPACE_REGEX, " ")
             if (text.isEmpty()) continue
-            
+
             var isRedundant = false
-            var i = 0
-            while (i < deduped.size) {
-                val existingNorm = deduped[i].origin1layer.trim().replace(Regex("\\s+"), " ")
+            var i = deduped.size - 1
+            val stop = (deduped.size - DEDUPE_WINDOW).coerceAtLeast(0)
+            while (i >= stop) {
+                val existingNorm = deduped[i].origin1layer // 이미 정규화되어 저장됨
                 if (text.contains(existingNorm) || existingNorm.contains(text)) {
                     if (text.length > existingNorm.length) {
                         deduped.removeAt(i) // 기존 조각 제거
-                        continue
                     } else {
                         isRedundant = true // 더 긴 게 이미 있음
                         break
                     }
                 }
-                i++
+                i--
             }
             if (!isRedundant) {
                 deduped.add(item.copy(origin1layer = text))
             }
         }
-        _transcriptRegistry.value = deduped.sortedBy { it.anchorTimeMs }
+        _transcriptRegistry.value = deduped
         Log.i(TAG, "[REGISTRY-SSOT] Global Atomic Clean completed: ${deduped.size} lines.")
     }
 
     /** [V5-PROACTIVE-SYNC] 번역이 완료된 데이터를 레지스트리에 통합 및 전파 */
+    fun upsertTranscriptFull(data: SubtitleData) = upsertTranscriptFullBatch(listOf(data))
+
+    /** [PERF] 번역 배치 결과를 한 번에 반영 (줄마다 전체 리스트 복사/정렬/방출하던 것을 배치당 1회로) */
     @Synchronized
-    fun upsertTranscriptFull(data: SubtitleData) {
-        val currentList = transcriptRegistry.toMutableList()
-        val index = currentList.indexOfFirst { it.anchorTimeMs == data.anchorTimeMs }
-        if (index != -1) {
-            currentList[index] = data
-        } else {
-            currentList.add(data)
+    fun upsertTranscriptFullBatch(batch: List<SubtitleData>) {
+        if (batch.isEmpty()) return
+        val currentList = ArrayList(transcriptRegistry)
+        for (data in batch) {
+            val idx = lowerBound(currentList, data.anchorTimeMs)
+            if (idx < currentList.size && currentList[idx].anchorTimeMs == data.anchorTimeMs) {
+                currentList[idx] = data
+            } else {
+                currentList.add(idx, data)
+            }
         }
-        _transcriptRegistry.value = currentList.sortedBy { it.anchorTimeMs }
+        _transcriptRegistry.value = currentList
     }
 
     /** [V5-PATCH-LOGIC] 실시간 추출 원문을 레지스트리에 병합 (Global Atomic Dedupe) */
     @Synchronized
     fun upsertTranscriptWithDedupe(data: SubtitleData) {
-        val currentList = transcriptRegistry.toMutableList()
         val rawInput = data.origin1layer.trim()
         if (rawInput.isEmpty()) return
-        
-        val newText = rawInput.replace(Regex("\\s+"), " ")
+        val newText = rawInput.replace(WHITESPACE_REGEX, " ")
 
-        // [V5-GLOBAL-ATOMIC-DEDUPE] 시간과 내용의 상관관계를 분석하여 정밀 병합
-        var i = 0
-        while (i < currentList.size) {
+        // [V5-GLOBAL-ATOMIC-DEDUPE] 병합 조건이 "시간 차이 500ms 이내"이므로 그 구간만 이진 탐색으로 검사
+        val currentList = ArrayList(transcriptRegistry)
+        var i = lowerBound(currentList, data.anchorTimeMs - 499)
+        while (i < currentList.size && currentList[i].anchorTimeMs < data.anchorTimeMs + 500) {
             val existing = currentList[i]
-            val existingNorm = existing.origin1layer.trim().replace(Regex("\\s+"), " ")
-            
+            val existingNorm = existing.origin1layer.trim().replace(WHITESPACE_REGEX, " ")
             if (newText.contains(existingNorm) || existingNorm.contains(newText)) {
-                // 내용이 포함관계이고 시간 차이가 500ms 이내일 때만 병합 처리 (손실 방지)
-                if (Math.abs(data.anchorTimeMs - existing.anchorTimeMs) < 500) {
-                    if (newText.length >= existing.origin1layer.length) {
-                        currentList.removeAt(i)
-                        continue 
-                    } else {
-                        return
-                    }
+                if (newText.length >= existing.origin1layer.length) {
+                    currentList.removeAt(i)
+                    continue
+                } else {
+                    return
                 }
             }
             i++
         }
 
-        currentList.add(data.copy(origin1layer = newText))
-        _transcriptRegistry.value = currentList.sortedBy { it.anchorTimeMs }
+        val insertAt = lowerBound(currentList, data.anchorTimeMs)
+        currentList.add(insertAt, data.copy(origin1layer = newText))
+        _transcriptRegistry.value = currentList
     }
 
     /** [V5-BATCH-SOURCE] 미번역 구간 문장을 추출 */
     fun getUntranslatedSegment(currentTimeMs: Long, targetSentenceParity: Int): List<SubtitleData> {
         val safeSegmentCount = targetSentenceParity * 3
-        return transcriptRegistry
-            .filter { it.anchorTimeMs >= currentTimeMs && it.tras2layer.isNullOrBlank() }
-            .take(safeSegmentCount)
+        val reg = transcriptRegistry
+        val result = ArrayList<SubtitleData>(safeSegmentCount)
+        var i = lowerBound(reg, currentTimeMs)
+        while (i < reg.size && result.size < safeSegmentCount) {
+            if (reg[i].tras2layer.isNullOrBlank()) result.add(reg[i])
+            i++
+        }
+        return result
     }
 
     /** [GLOBAL-FLUSH] 전체 시스템 자막 상태 초기화 (영상 변경 시 필수) */
@@ -221,9 +246,10 @@ object GlobalSubtitleRelay {
     /** 시간대(ms)를 기준으로 대본에서 가장 근접한 문장을 찾아냄 */
     fun findTranscriptMatch(timeMs: Long): SubtitleData? {
         // [V5-MATCH-STABILIZER] 1000ms로 윈도우를 확장하여 싱크 유실 방지
-        return transcriptRegistry.find { 
-            Math.abs(it.anchorTimeMs - timeMs) < 1000 
-        }
+        // [PERF] 정렬된 레지스트리에서 이진 탐색 (기존 find와 동일하게 윈도우 내 가장 이른 문장 반환)
+        val reg = transcriptRegistry
+        val idx = lowerBound(reg, timeMs - 999)
+        return if (idx < reg.size && reg[idx].anchorTimeMs < timeMs + 1000) reg[idx] else null
     }
 
     /** 텍스트 내용이 완전히 일치하는 대본을 찾아냄 */
@@ -234,10 +260,9 @@ object GlobalSubtitleRelay {
 
     /** [LOOK-AHEAD] 특정 시간 이후의 미래 문장들을 가져옴 (번역 문맥용) */
     fun findFutureTranscripts(startTimeMs: Long, count: Int): List<String> {
-        return transcriptRegistry
-            .filter { it.anchorTimeMs > startTimeMs }
-            .take(count)
-            .map { it.origin1layer }
+        val reg = transcriptRegistry
+        val from = lowerBound(reg, startTimeMs + 1)
+        return reg.subList(from, minOf(reg.size, from + count)).map { it.origin1layer }
     }
 
     /** [HISTORY-LOOKUP] 특정 시간 이전의 과거 문장들을 가져옴 (번역 문맥용) */
@@ -248,8 +273,9 @@ object GlobalSubtitleRelay {
     /** [LIVE-CONTEXT-ENGINE] 대본 레지스트리 또는 실시간 버퍼에서 유동적으로 과거 데이터 추출 */
     private fun findPastSubtitleData(currentTimeMs: Long, count: Int): List<SubtitleData> {
         // 1순위: 대본 레지스트리 (수동 자막이 있을 때 우선권)
-        val fromRegistry = transcriptRegistry.filter { it.anchorTimeMs < currentTimeMs }
-        if (fromRegistry.isNotEmpty()) return fromRegistry.takeLast(count)
+        val reg = transcriptRegistry
+        val end = lowerBound(reg, currentTimeMs)
+        if (end > 0) return reg.subList((end - count).coerceAtLeast(0), end).toList()
         
         // 2순위: 실시간 버퍼 (라이브 추출 시 사용)
         return bufferRegistry.values
@@ -315,14 +341,15 @@ object GlobalSubtitleRelay {
         }
 
         private fun assembleContextVOD(dataL1: SubtitleData, dataL2L3: SubtitleData, registry: List<SubtitleData>): SubtitleData {
-            val futureRegistryL1 = registry.filter { it.anchorTimeMs > dataL1.anchorTimeMs }
-            val futureRegistryL2L3 = registry.filter { it.anchorTimeMs > dataL2L3.anchorTimeMs }
+            // [PERF] 전체 filter 복사 대신 이진 탐색 + subList 뷰 (getUniqueFuture는 앞쪽 몇 개만 소비)
+            val futureRegistryL1 = registry.subList(lowerBound(registry, dataL1.anchorTimeMs + 1), registry.size)
+            val futureRegistryL2L3 = registry.subList(lowerBound(registry, dataL2L3.anchorTimeMs + 1), registry.size)
 
             fun getUniqueFuture(count: Int, startData: SubtitleData, futureReg: List<SubtitleData>, layerSelector: (SubtitleData) -> String?): List<String> {
                 val uniqueList = mutableListOf<String>()
                 val uniqueNorms = mutableSetOf<String>()
                 val currentText = layerSelector(startData).orEmpty()
-                val currentNorm = currentText.replace(Regex("[^\\p{L}\\p{N}]"), "").trim()
+                val currentNorm = currentText.replace(NON_WORD_REGEX, "").trim()
                 if (currentNorm.isNotBlank()) uniqueNorms.add(currentNorm)
 
                 for (entry in futureReg) {
@@ -330,7 +357,7 @@ object GlobalSubtitleRelay {
                     // [V5-SENTENCE-INTEGRITY] 불필요한 분절 없이 문장 흐름 보존
                     val segments = rawText.split("\n").filter { it.isNotBlank() }
                     for (s in segments) {
-                        val norm = s.replace(Regex("[^\\p{L}\\p{N}]"), "").trim()
+                        val norm = s.replace(NON_WORD_REGEX, "").trim()
                         if (norm.isNotBlank() && !uniqueNorms.contains(norm)) {
                             uniqueList.add(s.trim())
                             uniqueNorms.add(norm)

@@ -154,12 +154,15 @@ class OverlayViewManager(private val context: Context) {
         val savedWords = GlobalSubtitleRelay.savedVocabWords
         if (savedWords.isEmpty() || text.isBlank()) return text
 
+        // [PERF] 저장 단어 전체를 순회하며 indexOf 하던 방식 → 자막을 토큰으로 나눠 Set O(1) 조회
         val spannable = SpannableString(text)
-        for (word in savedWords) {
-            if (word.length < 2 && !word.any { it.isLetter() }) continue
-            var startIndex = text.indexOf(word, ignoreCase = true)
-            while (startIndex >= 0) {
-                val endIndex = startIndex + word.length
+        var cursor = 0
+        for (token in com.viitor.pipeline.core.MorphemeAgent.tokenize(text)) {
+            val startIndex = text.indexOf(token, cursor)
+            if (startIndex < 0) continue
+            val endIndex = startIndex + token.length
+            cursor = endIndex
+            if (savedWords.contains(token.trim().lowercase())) {
                 spannable.setSpan(
                     BackgroundColorSpan(Color.parseColor("#FFE57F")), // 형광 하이라이트 (노랑)
                     startIndex,
@@ -178,7 +181,6 @@ class OverlayViewManager(private val context: Context) {
                     endIndex,
                     Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
                 )
-                startIndex = text.indexOf(word, endIndex, ignoreCase = true)
             }
         }
         return spannable
